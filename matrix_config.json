@@ -1,0 +1,18 @@
+{
+    "left_port": "COM5",
+    "right_port": "COM3",
+    "mode": "Vertical Spectrum",
+    "brightness": 127,
+    "star_density": 0.1,
+    "noise_gate": 0.05,
+    "manual_waveform_gain": 1.0,
+    "auto_gain_enabled": true,
+    "waveform_mirror_type": "Center",
+    "left_flip_v": false,
+    "left_flip_h": true,
+    "right_flip_v": false,
+    "right_flip_h": false,
+    "stereo_separation": true,
+    "show_spectrum_peaks": false,
+    "preview_paused": true
+}
