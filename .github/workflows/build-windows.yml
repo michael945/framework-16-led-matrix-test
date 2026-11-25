@@ -3,9 +3,13 @@ name: Build Windows Executable
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -43,3 +47,24 @@ jobs:
           path: |
             target/release/framework-16-led-matrix.exe
             matrix_config.json
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag `
+            target/release/framework-16-led-matrix.exe `
+            matrix_config.json `
+            --title "$tag - Framework 16 LED Matrix Controller (Rust for Windows)" `
+            --notes "## Framework 16 LED Matrix Controller (Rust for Windows)
+
+          - 原生 Rust Windows 單一執行檔（無需 Python 或外部 DLL）
+          - 支援 Windows 11 休眠 / Modern Standby (S0ix) / USB 熱插拔自動恢復
+          - 完整 6 種模式：All On、System Monitor (原生 PDH)、Classic Spectrum (WASAPI Loopback + FFT)、Mirror Wave、Stars、All Off
+          - 雙 9×34 LED 即時模擬器 + Windows 系統匣常駐（支援 \`--minimized\` 開機自動縮小啟動）
+
+          ### 檔案說明
+          - \`framework-16-led-matrix.exe\`：Windows x64 MSVC Release 執行檔
+          - \`matrix_config.json\`：預設設定檔（請置於與 \`.exe\` 相同目錄）"
