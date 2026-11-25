@@ -2,7 +2,7 @@ use crate::config::{MirrorType, OperationMode, PanelSide};
 use crate::controller::ControllerSnapshot;
 use crate::engine::{AnimationEngine, EngineSnapshot};
 use crate::protocol::{Grid, MATRIX_HEIGHT, MATRIX_WIDTH};
-use crate::tray::{SystemTray, TrayUiBridge};
+use crate::tray::{wake_hidden_window, SystemTray, TrayUiBridge};
 use egui::{Color32, Rounding, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -35,11 +35,32 @@ pub struct LedMatrixApp {
     engine: Arc<AnimationEngine>,
     tray: Option<SystemTray>,
     bridge: Arc<TrayUiBridge>,
+    main_hwnd: isize,
     show_reset_confirm: bool,
     start_minimized_pending: bool,
     window_hidden_to_tray: bool,
+    #[cfg(windows)]
+    pending_restore: bool,
     last_synced_mode: Option<OperationMode>,
     last_synced_brightness: Option<u8>,
+}
+
+fn extract_main_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        _cc.window_handle()
+            .ok()
+            .and_then(|wh| match wh.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 impl LedMatrixApp {
@@ -50,11 +71,13 @@ impl LedMatrixApp {
     ) -> Self {
         apply_dark_theme(&cc.egui_ctx);
 
+        let main_hwnd = extract_main_hwnd(cc);
         let bridge = TrayUiBridge::new();
         let tray = match SystemTray::new(
             Arc::clone(&engine),
             Arc::clone(&bridge),
             cc.egui_ctx.clone(),
+            main_hwnd,
         ) {
             Ok(t) => Some(t),
             Err(err) => {
@@ -67,17 +90,29 @@ impl LedMatrixApp {
             engine,
             tray,
             bridge,
+            main_hwnd,
             show_reset_confirm: false,
             start_minimized_pending: start_minimized,
             window_hidden_to_tray: false,
+            #[cfg(windows)]
+            pending_restore: false,
             last_synced_mode: None,
             last_synced_brightness: None,
         }
     }
 
-    fn shutdown_and_close(&self, ctx: &egui::Context) {
+    fn shutdown_and_close(&mut self, ctx: &egui::Context) {
+        self.bridge.shutdown_started.store(true, Ordering::SeqCst);
+        // Drop SystemTray immediately on the main UI thread so Windows removes
+        // the tray icon via Shell_NotifyIconW(NIM_DELETE) without leaving ghosts.
+        self.tray.take();
         self.engine.stop();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // If exiting while hidden and ViewportEvent::Close was not yet present on
+        // this frame, post WM_PAINT so eframe runs the final close pass and exits.
+        if self.window_hidden_to_tray && !ctx.input(|i| i.viewport().close_requested()) {
+            wake_hidden_window(self.main_hwnd, ctx);
+        }
     }
 }
 
@@ -114,6 +149,10 @@ impl eframe::App for LedMatrixApp {
         // Handle show window requested from system tray
         if self.bridge.show_window.swap(false, Ordering::SeqCst) {
             self.window_hidden_to_tray = false;
+            #[cfg(windows)]
+            {
+                self.pending_restore = true;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -122,9 +161,14 @@ impl eframe::App for LedMatrixApp {
         // Minimize-to-tray interception on Windows (matches Tkinter `<Unmap>` -> `withdraw()`)
         #[cfg(windows)]
         {
-            if !self.window_hidden_to_tray
-                && ctx.input(|i| i.viewport().minimized == Some(true))
-            {
+            let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            if self.pending_restore {
+                // Wait until the window finishes un-minimizing before re-arming
+                // minimize-to-tray so restoring from tray cannot immediately re-hide it.
+                if !is_minimized {
+                    self.pending_restore = false;
+                }
+            } else if !self.window_hidden_to_tray && is_minimized {
                 self.window_hidden_to_tray = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
@@ -132,6 +176,8 @@ impl eframe::App for LedMatrixApp {
 
         // Clean shutdown when user clicks window X button
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.bridge.shutdown_started.store(true, Ordering::SeqCst);
+            self.tray.take();
             self.engine.stop();
         }
 
@@ -139,7 +185,9 @@ impl eframe::App for LedMatrixApp {
         let ctrl_snap = self.engine.controller().snapshot();
 
         // Keep tray menu checkmarks synchronized with current mode & brightness
-        if self.last_synced_mode != Some(eng_snap.config.mode)
+        let force_sync = self.bridge.sync_tray_checks.swap(false, Ordering::SeqCst);
+        if force_sync
+            || self.last_synced_mode != Some(eng_snap.config.mode)
             || self.last_synced_brightness != Some(eng_snap.config.brightness)
         {
             self.last_synced_mode = Some(eng_snap.config.mode);
@@ -149,9 +197,9 @@ impl eframe::App for LedMatrixApp {
             }
         }
 
-        // Schedule repaint: 30 FPS when preview is live and visible, slow 5 FPS when paused/hidden
+        // Schedule repaint: 30 FPS when preview is live and visible, slow 5 FPS when paused,
+        // and idle (no repaint timer) while hidden in the system tray.
         if self.window_hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(500));
             return;
         } else if eng_snap.config.preview_paused {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -206,6 +254,8 @@ impl eframe::App for LedMatrixApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.bridge.shutdown_started.store(true, Ordering::SeqCst);
+        self.tray.take();
         self.engine.stop();
     }
 }

@@ -55,6 +55,8 @@ pub fn create_glowing_icon_rgba() -> (Vec<u8>, u32, u32) {
 pub struct TrayUiBridge {
     pub show_window: AtomicBool,
     pub exit_requested: AtomicBool,
+    pub shutdown_started: AtomicBool,
+    pub sync_tray_checks: AtomicBool,
 }
 
 impl TrayUiBridge {
@@ -62,6 +64,8 @@ impl TrayUiBridge {
         Arc::new(Self {
             show_window: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            sync_tray_checks: AtomicBool::new(false),
         })
     }
 }
@@ -71,11 +75,20 @@ mod win_tray {
     use super::{create_glowing_icon_rgba, TrayUiBridge};
     use crate::config::OperationMode;
     use crate::engine::AnimationEngine;
+    use std::ffi::c_void;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::thread;
-    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+    use std::time::Duration;
+    use tray_icon::menu::{
+        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+    };
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, PostMessageW, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+        SW_SHOWNOACTIVATE, WM_CLOSE, WM_PAINT,
+    };
 
     const BRIGHTNESS_PRESETS: [(&str, u8); 5] = [
         ("10%", 25),
@@ -97,6 +110,7 @@ mod win_tray {
             engine: Arc<AnimationEngine>,
             bridge: Arc<TrayUiBridge>,
             egui_ctx: egui::Context,
+            main_hwnd: isize,
         ) -> Result<Self, String> {
             let snap = engine.snapshot();
 
@@ -175,7 +189,7 @@ mod win_tray {
                                 let Ok(ev) = ev else { break; };
                                 let id = ev.id;
                                 if id == show_id {
-                                    request_show_window(&bridge, &egui_ctx);
+                                    request_show_window(main_hwnd, &bridge, &egui_ctx);
                                 } else if id == rescan_hw_id {
                                     engine.rescan_hardware_async();
                                     egui_ctx.request_repaint();
@@ -186,18 +200,16 @@ mod win_tray {
                                     engine.controller().swap_ports();
                                     egui_ctx.request_repaint();
                                 } else if id == exit_id {
-                                    bridge.exit_requested.store(true, Ordering::SeqCst);
-                                    engine.stop();
-                                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    egui_ctx.request_repaint();
+                                    request_exit_app(main_hwnd, &bridge, &egui_ctx);
                                     break;
                                 } else if let Some((_, mode)) = mode_id_map.iter().find(|(mid, _)| *mid == id) {
                                     engine.set_mode(*mode);
-                                    egui_ctx.request_repaint();
+                                    bridge.sync_tray_checks.store(true, Ordering::SeqCst);
+                                    wake_hidden_window(main_hwnd, &egui_ctx);
                                 } else if let Some((_, bval)) = brightness_id_map.iter().find(|(bid, _)| *bid == id) {
                                     engine.set_brightness(*bval);
-                                    egui_ctx.request_repaint();
+                                    bridge.sync_tray_checks.store(true, Ordering::SeqCst);
+                                    wake_hidden_window(main_hwnd, &egui_ctx);
                                 }
                             }
                             recv(icon_rx) -> ev => {
@@ -209,7 +221,7 @@ mod win_tray {
                                         button_state: MouseButtonState::Up,
                                         ..
                                     } => {
-                                        request_show_window(&bridge, &egui_ctx);
+                                        request_show_window(main_hwnd, &bridge, &egui_ctx);
                                     }
                                     _ => {}
                                 }
@@ -236,12 +248,75 @@ mod win_tray {
         }
     }
 
-    fn request_show_window(bridge: &TrayUiBridge, ctx: &egui::Context) {
-        bridge.show_window.store(true, Ordering::SeqCst);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    /// Wake the main eframe/winit window so `App::update()` runs even when the
+    /// window is hidden (`SW_HIDE`). On Windows, `RedrawWindow` (used by winit's
+    /// `request_redraw`) does not deliver synthesized `WM_PAINT` to hidden windows,
+    /// whereas posting `WM_PAINT` directly to the HWND's message queue does.
+    pub fn wake_hidden_window(main_hwnd: isize, ctx: &egui::Context) {
+        if main_hwnd != 0 {
+            unsafe {
+                let hwnd = HWND(main_hwnd as *mut c_void);
+                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+        }
         ctx.request_repaint();
+    }
+
+    fn request_show_window(main_hwnd: isize, bridge: &TrayUiBridge, ctx: &egui::Context) {
+        bridge.show_window.store(true, Ordering::SeqCst);
+        if main_hwnd != 0 {
+            unsafe {
+                let hwnd = HWND(main_hwnd as *mut c_void);
+                // ShowWindowAsync directly un-hides/restores the Win32 HWND so winit
+                // immediately receives WM_SIZE/WM_PAINT and wakes eframe::App::update().
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn request_exit_app(main_hwnd: isize, bridge: &TrayUiBridge, ctx: &egui::Context) {
+        bridge.exit_requested.store(true, Ordering::SeqCst);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if main_hwnd != 0 {
+            unsafe {
+                let hwnd = HWND(main_hwnd as *mut c_void);
+                // Post WM_CLOSE so eframe/winit immediately records ViewportEvent::Close,
+                // then post WM_PAINT so App::update() runs even while hidden (SW_HIDE)
+                // to drop SystemTray (Shell_NotifyIconW NIM_DELETE) and exit cleanly.
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+        }
+        ctx.request_repaint();
+
+        // Fallback safety net: if the UI thread hasn't entered shutdown within 300ms,
+        // briefly show without activation and re-post WM_CLOSE so eframe is guaranteed
+        // to run update(), drop the tray icon on the main thread, and exit cleanly.
+        for _ in 0..30 {
+            if bridge.shutdown_started.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if !bridge.shutdown_started.load(Ordering::SeqCst) && main_hwnd != 0 {
+            unsafe {
+                let hwnd = HWND(main_hwnd as *mut c_void);
+                let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -259,15 +334,20 @@ mod stub_tray {
             _engine: Arc<AnimationEngine>,
             _bridge: Arc<TrayUiBridge>,
             _egui_ctx: egui::Context,
+            _main_hwnd: isize,
         ) -> Result<Self, String> {
             Ok(Self)
         }
 
         pub fn sync_checks(&self, _mode: OperationMode, _brightness: u8) {}
     }
+
+    pub fn wake_hidden_window(_main_hwnd: isize, ctx: &egui::Context) {
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(windows)]
-pub use win_tray::SystemTray;
+pub use win_tray::{wake_hidden_window, SystemTray};
 #[cfg(not(windows))]
-pub use stub_tray::SystemTray;
+pub use stub_tray::{wake_hidden_window, SystemTray};
