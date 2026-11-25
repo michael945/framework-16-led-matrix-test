@@ -10,15 +10,17 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      VSCMD_SKIP_SENDTELEMETRY: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -30,10 +32,12 @@ jobs:
         run: cargo test
 
       - name: Build Windows Release (.exe)
-        run: cargo build --release
+        run: |
+          cargo build --release
+          Stop-Process -Name vctip -Force -ErrorAction SilentlyContinue
 
       - name: Upload Windows executable artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: framework-16-led-matrix-windows-x64
           path: |
