@@ -2,8 +2,8 @@ use crate::config::{MirrorType, OperationMode, PanelSide};
 use crate::controller::ControllerSnapshot;
 use crate::engine::{AnimationEngine, EngineSnapshot};
 use crate::protocol::{Grid, MATRIX_HEIGHT, MATRIX_WIDTH};
-use crate::tray::{wake_hidden_window, SystemTray, TrayUiBridge};
-use egui::{Color32, Rounding, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
+use crate::tray::{SystemTray, TrayUiBridge};
+use egui::{Color32, CornerRadius, Frame, Margin, Pos2, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +35,6 @@ pub struct LedMatrixApp {
     engine: Arc<AnimationEngine>,
     tray: Option<SystemTray>,
     bridge: Arc<TrayUiBridge>,
-    main_hwnd: isize,
     show_reset_confirm: bool,
     start_minimized_pending: bool,
     window_hidden_to_tray: bool,
@@ -90,7 +89,6 @@ impl LedMatrixApp {
             engine,
             tray,
             bridge,
-            main_hwnd,
             show_reset_confirm: false,
             start_minimized_pending: start_minimized,
             window_hidden_to_tray: false,
@@ -108,11 +106,6 @@ impl LedMatrixApp {
         self.tray.take();
         self.engine.stop();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        // If exiting while hidden and ViewportEvent::Close was not yet present on
-        // this frame, post WM_PAINT so eframe runs the final close pass and exits.
-        if self.window_hidden_to_tray && !ctx.input(|i| i.viewport().close_requested()) {
-            wake_hidden_window(self.main_hwnd, ctx);
-        }
     }
 }
 
@@ -125,11 +118,16 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = BG_BTN_ALT;
     visuals.widgets.active.bg_fill = ACCENT_CYAN;
     visuals.selection.bg_fill = ACCENT_CYAN;
-    ctx.set_visuals(visuals);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
 }
 
 impl eframe::App for LedMatrixApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Runs before `ui()` when visible, and also runs via logic-only pass (without
+    /// egui layout or OpenGL swap) when the window is hidden in the system tray and
+    /// woken by an event. Never schedules a periodic repaint here so the event loop
+    /// stays in `ControlFlow::Wait` (0% CPU) while hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Handle deferred --minimized / --tray startup
         if self.start_minimized_pending {
             self.start_minimized_pending = false;
@@ -179,12 +177,11 @@ impl eframe::App for LedMatrixApp {
             self.bridge.shutdown_started.store(true, Ordering::SeqCst);
             self.tray.take();
             self.engine.stop();
+            return;
         }
 
-        let eng_snap = self.engine.snapshot();
-        let ctrl_snap = self.engine.controller().snapshot();
-
         // Keep tray menu checkmarks synchronized with current mode & brightness
+        let eng_snap = self.engine.snapshot();
         let force_sync = self.bridge.sync_tray_checks.swap(false, Ordering::SeqCst);
         if force_sync
             || self.last_synced_mode != Some(eng_snap.config.mode)
@@ -196,21 +193,28 @@ impl eframe::App for LedMatrixApp {
                 tray.sync_checks(eng_snap.config.mode, eng_snap.config.brightness);
             }
         }
+    }
 
-        // Schedule repaint: 30 FPS when preview is live and visible, slow 5 FPS when paused,
-        // and idle (no repaint timer) while hidden in the system tray.
-        if self.window_hidden_to_tray {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.window_hidden_to_tray || self.bridge.exit_requested.load(Ordering::SeqCst) {
             return;
-        } else if eng_snap.config.preview_paused {
+        }
+
+        let ctx = ui.ctx().clone();
+        let eng_snap = self.engine.snapshot();
+        let ctrl_snap = self.engine.controller().snapshot();
+
+        // Schedule repaint only while visible: 30 FPS when preview is live, 5 FPS when paused.
+        if eng_snap.config.preview_paused {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        let root_frame = Frame::none().fill(BG_ROOT).inner_margin(Margin::same(14.0));
+        let root_frame = Frame::new().fill(BG_ROOT).inner_margin(Margin::same(14));
         egui::CentralPanel::default()
             .frame(root_frame)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.columns(3, |cols| {
                     // Column 0: Dual Matrix Live Preview + Status & Calibration + Audio Device
                     self.render_left_column(&mut cols[0], &eng_snap, &ctrl_snap);
@@ -219,7 +223,7 @@ impl eframe::App for LedMatrixApp {
                     self.render_middle_column(&mut cols[1], &eng_snap);
 
                     // Column 2: Dynamic Mode Parameters + System Control
-                    self.render_right_column(&mut cols[2], ctx, &eng_snap);
+                    self.render_right_column(&mut cols[2], &ctx, &eng_snap);
                 });
             });
 
@@ -229,7 +233,7 @@ impl eframe::App for LedMatrixApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.label(
                         "Are you sure you want to restore all settings and port mappings to defaults?",
                     );
@@ -498,10 +502,10 @@ impl LedMatrixApp {
             }
 
             ui.add_space(12.0);
-            Frame::none()
+            Frame::new()
                 .fill(BG_ROOT)
-                .rounding(Rounding::same(6.0))
-                .inner_margin(Margin::same(10.0))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
@@ -836,10 +840,10 @@ impl LedMatrixApp {
 }
 
 fn card_frame() -> Frame {
-    Frame::none()
+    Frame::new()
         .fill(BG_CARD)
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::same(14.0))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(14))
 }
 
 fn draw_separator(ui: &mut egui::Ui) {
@@ -858,7 +862,7 @@ fn full_width_button(
         [ui.available_width(), height],
         egui::Button::new(RichText::new(text).size(12.5).strong().color(fg))
             .fill(bg)
-            .rounding(Rounding::same(4.0)),
+            .corner_radius(CornerRadius::same(4)),
     )
 }
 
@@ -908,9 +912,10 @@ fn draw_matrix_canvas(ui: &mut egui::Ui, grid: &Grid, brightness: f32, paused: b
 
     painter.rect(
         rect,
-        Rounding::same(4.0),
+        CornerRadius::same(4),
         BG_CANVAS,
         Stroke::new(1.0_f32, SEP_COLOR),
+        StrokeKind::Middle,
     );
 
     let glow = (255.0 * brightness.clamp(0.0, 1.0)) as u8;

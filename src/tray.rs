@@ -87,7 +87,7 @@ mod win_tray {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, PostMessageW, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
-        SW_SHOWNOACTIVATE, WM_CLOSE, WM_PAINT,
+        SW_SHOWNOACTIVATE, WM_CLOSE,
     };
 
     const BRIGHTNESS_PRESETS: [(&str, u8); 5] = [
@@ -205,11 +205,11 @@ mod win_tray {
                                 } else if let Some((_, mode)) = mode_id_map.iter().find(|(mid, _)| *mid == id) {
                                     engine.set_mode(*mode);
                                     bridge.sync_tray_checks.store(true, Ordering::SeqCst);
-                                    wake_hidden_window(main_hwnd, &egui_ctx);
+                                    egui_ctx.request_repaint();
                                 } else if let Some((_, bval)) = brightness_id_map.iter().find(|(bid, _)| *bid == id) {
                                     engine.set_brightness(*bval);
                                     bridge.sync_tray_checks.store(true, Ordering::SeqCst);
-                                    wake_hidden_window(main_hwnd, &egui_ctx);
+                                    egui_ctx.request_repaint();
                                 }
                             }
                             recv(icon_rx) -> ev => {
@@ -248,34 +248,19 @@ mod win_tray {
         }
     }
 
-    /// Wake the main eframe/winit window so `App::update()` runs even when the
-    /// window is hidden (`SW_HIDE`). On Windows, `RedrawWindow` (used by winit's
-    /// `request_redraw`) does not deliver synthesized `WM_PAINT` to hidden windows,
-    /// whereas posting `WM_PAINT` directly to the HWND's message queue does.
-    pub fn wake_hidden_window(main_hwnd: isize, ctx: &egui::Context) {
-        if main_hwnd != 0 {
-            unsafe {
-                let hwnd = HWND(main_hwnd as *mut c_void);
-                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
-            }
-        }
-        ctx.request_repaint();
-    }
-
     fn request_show_window(main_hwnd: isize, bridge: &TrayUiBridge, ctx: &egui::Context) {
         bridge.show_window.store(true, Ordering::SeqCst);
         if main_hwnd != 0 {
             unsafe {
                 let hwnd = HWND(main_hwnd as *mut c_void);
-                // ShowWindowAsync directly un-hides/restores the Win32 HWND so winit
-                // immediately receives WM_SIZE/WM_PAINT and wakes eframe::App::update().
+                // ShowWindowAsync directly restores/shows the Win32 HWND and brings it
+                // to the foreground while our process still holds tray foreground rights.
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 } else {
                     let _ = ShowWindowAsync(hwnd, SW_SHOW);
                 }
                 let _ = SetForegroundWindow(hwnd);
-                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
             }
         }
         ctx.request_repaint();
@@ -287,18 +272,17 @@ mod win_tray {
         if main_hwnd != 0 {
             unsafe {
                 let hwnd = HWND(main_hwnd as *mut c_void);
-                // Post WM_CLOSE so eframe/winit immediately records ViewportEvent::Close,
-                // then post WM_PAINT so App::update() runs even while hidden (SW_HIDE)
-                // to drop SystemTray (Shell_NotifyIconW NIM_DELETE) and exit cleanly.
+                // Post WM_CLOSE so winit/eframe immediately records ViewportEvent::Close;
+                // eframe 0.37 runs App::logic() even while hidden to drop SystemTray
+                // (Shell_NotifyIconW NIM_DELETE) and exit cleanly without flashing.
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
             }
         }
         ctx.request_repaint();
 
         // Fallback safety net: if the UI thread hasn't entered shutdown within 300ms,
         // briefly show without activation and re-post WM_CLOSE so eframe is guaranteed
-        // to run update(), drop the tray icon on the main thread, and exit cleanly.
+        // to run logic(), drop the tray icon on the main thread, and exit cleanly.
         for _ in 0..30 {
             if bridge.shutdown_started.load(Ordering::SeqCst) {
                 return;
@@ -311,7 +295,6 @@ mod win_tray {
                 let hwnd = HWND(main_hwnd as *mut c_void);
                 let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -341,13 +324,9 @@ mod stub_tray {
 
         pub fn sync_checks(&self, _mode: OperationMode, _brightness: u8) {}
     }
-
-    pub fn wake_hidden_window(_main_hwnd: isize, ctx: &egui::Context) {
-        ctx.request_repaint();
-    }
 }
 
 #[cfg(windows)]
-pub use win_tray::{wake_hidden_window, SystemTray};
+pub use win_tray::SystemTray;
 #[cfg(not(windows))]
-pub use stub_tray::{wake_hidden_window, SystemTray};
+pub use stub_tray::SystemTray;
